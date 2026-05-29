@@ -67,15 +67,15 @@ class WaypointExecutor(Node):
         result_future.add_done_callback(self.result_callback)
 
     def result_callback(self, future):
-        result = future.result().result
-        self.get_logger().info(f"Status: {result.result}")
+        # NavigateToPose result is std_msgs/Empty — check goal status code instead
+        status = future.result().status
+        self.get_logger().info(f"Goal status code: {status}")
 
-        # IMPORTANT: publish that we really reached the waypoint
-        if hasattr(result, "result") and result.result == 0: # SUCCEEDED
-            self.reached_pub.publish(Bool(data=True))
+        if status == 4:  # GoalStatus.STATUS_SUCCEEDED
+            self.get_logger().info("Waypoint reached successfully")
         else:
-            self.get_logger().warn("Goal failed or status unknown — forcing next waypoint")
-            self.reached_pub.publish(Bool(data=True))
+            self.get_logger().warn(f"Goal ended with status {status} — moving to next waypoint")
+        self.reached_pub.publish(Bool(data=True))
 
         self.current_goal_active = False
         self.send_next_goal()
