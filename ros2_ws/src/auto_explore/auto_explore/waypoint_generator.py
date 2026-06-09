@@ -1,9 +1,11 @@
 import rclpy
 from rclpy.node import Node
+from rclpy.time import Time as RclpyTime
 from nav_msgs.msg import OccupancyGrid
 from geometry_msgs.msg import PoseStamped
 import numpy as np
 from std_msgs.msg import Bool
+import tf2_ros
 
 # from sklearn.cluster import KMeans
 
@@ -20,19 +22,50 @@ class WaypointGenerator(Node):
         # memory for previously visited waypoints
         self.visited_points = []
 
+        # TF listener to get robot's current map-frame position
+        self.tf_buffer   = tf2_ros.Buffer()
+        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
+        self._robot_px: tuple | None = None   # (row, col) in current map grid
+
     def map_callback(self, msg):
+        first = self.map is None
         self.map = msg
-        self.get_logger().info("updated Map Received!")
-        if not self.initialized:
+        if first:
+            self.get_logger().info(
+                f"Map received: {msg.info.width}x{msg.info.height} px "
+                f"@ {msg.info.resolution:.3f} m/px"
+            )
             self.initialized = True
             self.tick()
 
+    def _update_robot_px(self) -> None:
+        """Look up the robot's current position in the map frame and cache as pixel coords."""
+        if self.map is None:
+            return
+        try:
+            t = self.tf_buffer.lookup_transform('map', 'chassis_link', RclpyTime())
+            wx = t.transform.translation.x
+            wy = t.transform.translation.y
+            origin = self.map.info.origin.position
+            res    = self.map.info.resolution
+            col = int((wx - origin.x) / res)
+            row = int((wy - origin.y) / res)
+            self._robot_px = (row, col)
+        except Exception:
+            pass   # keep last known position; TF might not be ready yet
+
     def is_far_enough(self, cx, cy):
-        min_dist = 1.0  # meters — reduced from 2.0 to match 25-cell block spacing
+        min_dist = 1.2   # metres — shorter steps reduce mid-path MPPI failures in tight aisles
+        res = self.map.info.resolution
+
+        # Never send a waypoint that is within min_dist of the robot's current position
+        if self._robot_px is not None:
+            robot_world_dist = np.hypot(cx - self._robot_px[0], cy - self._robot_px[1]) * res
+            if robot_world_dist < min_dist:
+                return False
+
         for vx, vy in self.visited_points:
-            dist = np.hypot(cx - vx, cy - vy)
-            world_dist = dist * self.map.info.resolution
-            if world_dist < min_dist:
+            if np.hypot(cx - vx, cy - vy) * res < min_dist:
                 return False
         return True
 
@@ -43,6 +76,8 @@ class WaypointGenerator(Node):
     def tick(self):
         if self.map is None:
             return
+
+        self._update_robot_px()
 
         grid = np.array(self.map.data).reshape((self.map.info.height,
                                                 self.map.info.width))
@@ -57,9 +92,9 @@ class WaypointGenerator(Node):
         # kmeans = KMeans(n_clusters=5, n_init='auto').fit(unexplored)
         # centroids = kmeans.cluster_centers_
 
-        # Cluster via fine grid — 25-cell blocks (1.25m each) give 4x more
-        # candidates than 50-cell blocks, covering more of the restaurant.
-        block_size = 25
+        # Cluster via fine grid — 15-cell blocks (0.75m each) give shorter per-waypoint
+        # paths, reducing mid-path MPPI failures in narrow restaurant aisles.
+        block_size = 15
         h, w = grid.shape
 
         centroids = []
@@ -97,12 +132,12 @@ class WaypointGenerator(Node):
 
         # store for future avoidance
         self.visited_points.append((cx, cy))
-        self.get_logger().info(f"Visited Points: {self.visited_points}")
+        self.get_logger().debug(f"Visited blocks: {len(self.visited_points)}/{len(centroids)}")
 
         # Snap centroid to nearest free cell with sufficient clearance from walls.
         # Uses pure-NumPy 8-connectivity dilation (avoids scipy / NumPy 2.x issues).
-        # Clearance = inflation_radius + robot_radius = (0.30 + 0.25) / 0.05 = 11 cells.
-        MIN_CLEARANCE = 11
+        # Clearance >= global inflation_radius / resolution = 0.28 / 0.05 = 5.6 → 6 cells.
+        MIN_CLEARANCE = 6
         inflated = (grid > 0)
         for _ in range(MIN_CLEARANCE):
             padded = np.pad(inflated, 1, constant_values=False)
@@ -145,7 +180,10 @@ class WaypointGenerator(Node):
         wp.pose.orientation.w = 1.0
 
         self.wp_pub.publish(wp)
-        self.get_logger().info(f"Published waypoint: {wx:.2f}, {wy:.2f}")
+        self.get_logger().info(
+            f"Waypoint → ({wx:.2f}, {wy:.2f})  "
+            f"[block {len(self.visited_points)}/{len(centroids)}]"
+        )
 
 def main(args=None):
     rclpy.init(args=args)
